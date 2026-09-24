@@ -378,7 +378,7 @@ static void process_image(const void *p, int size, int dev)
 
 		char *buf = (char *)p;
 		int g_size = 0;
-		int g_srcsize = (WIDTH * HEIGHT) * output.cpp;
+		int g_srcsize = size; /* actual captured size, may differ from WIDTH*HEIGHT*cpp due to line stride/alignment */
 
 		g_temp = (unsigned char *)malloc(sizeof(unsigned char) * g_srcsize);
 
@@ -737,7 +737,8 @@ static void mainloop(int start_dev)
 	pthread_t cap_tid, proc_tid;
 	sem_init(&sem, 0, 0);
 
-    frame_size = WIDTH * HEIGHT * output.cpp; // e.g., YUYV
+    /* frame_size was already set by init_device() from the driver-negotiated
+     * fmt.fmt.pix.sizeimage; just allocate the shared buffer here. */
     latest_frame = malloc(frame_size);
 
     pthread_create(&cap_tid, NULL, capture_thread, NULL);
@@ -1175,6 +1176,11 @@ static void init_device(int dev)
 
 	if (-1 == xioctl(fd[dev], VIDIOC_S_FMT, &fmt))
 		errno_exit("VIDIOC_S_FMT");
+
+	/* Use the size actually negotiated by the driver (it may differ from
+	 * WIDTH * HEIGHT * output.cpp due to line stride/alignment, which is
+	 * the case for raw12 on some drivers) instead of assuming a formula. */
+	frame_size = fmt.fmt.pix.sizeimage;
 
 	switch (io) {
 		case IO_METHOD_READ:
