@@ -553,10 +553,12 @@ static int read_frame(int dev, int count)
 			}
 
 			pthread_mutex_lock(&frame_lock);
-			if (frame_size != (buffers[index])[0].length)
-				break;
-			cur_device = dev;
-			memcpy(latest_frame, (buffers[index])[0].start, frame_size);
+			if (frame_size == (buffers[index])[0].length) {
+				cur_device = dev;
+				memcpy(latest_frame, (buffers[index])[0].start, frame_size);
+			} else {
+				fprintf(stderr, "frame size mismatch: expected %lu, got %zu\n", frame_size, (buffers[index])[0].length);
+			}
 			pthread_mutex_unlock(&frame_lock);
 
 			break;
@@ -581,10 +583,12 @@ static int read_frame(int dev, int count)
 			assert(buf.index < n_buffers[index]);
 
 			pthread_mutex_lock(&frame_lock);
-			if (frame_size != buf.bytesused)
-				break;
-			cur_device = dev;
-			memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+			if (frame_size == buf.bytesused) {
+				cur_device = dev;
+				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+			} else {
+				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
+			}
 			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
@@ -617,10 +621,12 @@ static int read_frame(int dev, int count)
 			assert(i < n_buffers[index]);
 
 			pthread_mutex_lock(&frame_lock);
-			if (frame_size != buf.bytesused)
-				break;
-			cur_device = dev;
-			memcpy(latest_frame, (void *)buf.m.userptr, frame_size);
+			if (frame_size == buf.bytesused) {
+				cur_device = dev;
+				memcpy(latest_frame, (void *)buf.m.userptr, frame_size);
+			} else {
+				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
+			}
 			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
@@ -637,12 +643,14 @@ static int read_frame(int dev, int count)
 				errno_exit("VIDIOC_DQBUF");
 
 			pthread_mutex_lock(&frame_lock);
-			if (frame_size != buf.bytesused)
-				break;
-			cur_device = dev;
-			dmabuf_sync((buffers[index])[buf.index].fd, true);
-			memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
-			dmabuf_sync((buffers[index])[buf.index].fd, false);
+			if (frame_size == buf.bytesused) {
+				cur_device = dev;
+				dmabuf_sync((buffers[index])[buf.index].fd, true);
+				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+				dmabuf_sync((buffers[index])[buf.index].fd, false);
+			} else {
+				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
+			}
 			pthread_mutex_unlock(&frame_lock);
 
 			/* enqueue a buffer */
