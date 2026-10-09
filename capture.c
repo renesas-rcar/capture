@@ -155,6 +155,9 @@ static char		   *cmem_name[N_BUFFERS_MAX] = {"/dev/cmem0","/dev/cmem1","/dev/cme
 							"/dev/cmem24","/dev/cmem25","/dev/cmem26","/dev/cmem27","/dev/cmem28","/dev/cmem29","/dev/cmem30","/dev/cmem31"};
 
 FILE *g_fp;
+/* Output file of the frame in latest_frame. Kept with the frame (under
+ * frame_lock) so the capture thread cannot change it while it is written. */
+char cur_filename[80];
 unsigned char *g_dst = NULL;
 unsigned char *g_temp = NULL;
 
@@ -365,6 +368,7 @@ static void process_image(const void *p, int size, int dev)
 
 	if (out_buf) {
 		if (strcmp(output.name, "rgb32") != 0 &&
+			strcmp(output.name, "raw8") != 0 &&
 			strcmp(output.name, "raw10") != 0 &&
 			strcmp(output.name, "raw12") != 0 &&
 			strcmp(output.name, "raw14") != 0 &&
@@ -373,6 +377,12 @@ static void process_image(const void *p, int size, int dev)
 			strcmp(output.name, "raw24") != 0 &&
 			strcmp(output.name, "raw28") != 0) {
 			fprintf(stderr, "format not supported to output to file\n");
+			return;
+		}
+
+		g_fp = fopen(cur_filename, "wb");
+		if (!g_fp) {
+			perror(cur_filename);
 			return;
 		}
 
@@ -403,6 +413,8 @@ static void process_image(const void *p, int size, int dev)
 
 		fprintf(stderr, "writing a image!\n");
 		fwrite(g_dst, sizeof(unsigned char), g_size, g_fp);
+		fclose(g_fp);
+		g_fp = NULL;
 
 		if (g_dst)
 			free(g_dst);
@@ -410,6 +422,7 @@ static void process_image(const void *p, int size, int dev)
 
 	if (out_fb) {
 		if (strcmp(output.name, "rgb32") == 0 ||
+			strcmp(output.name, "raw8") == 0 ||
 			strcmp(output.name, "raw10") == 0 ||
 			strcmp(output.name, "raw12") == 0 ||
 			strcmp(output.name, "raw14") == 0 ||
@@ -507,9 +520,9 @@ static int read_frame(int dev, int count)
 	struct v4l2_buffer buf;
 	unsigned int i;
 	int index = dev - start_dev;
+	char filename[80] = "";
 
 	if (out_buf) {
-		char filename[60];
 		time_t current_time = 0;
 		char *extension = "";
 
@@ -518,7 +531,8 @@ static int read_frame(int dev, int count)
 		if (strcmp(output.name, "rgb32") == 0) {
 			extension = "ppm";
 
-		} else if (strcmp(output.name, "raw10") == 0 ||
+		} else if (strcmp(output.name, "raw8") == 0 ||
+				   strcmp(output.name, "raw10") == 0 ||
 				   strcmp(output.name, "raw12") == 0 ||
 				   strcmp(output.name, "raw14") == 0 ||
 				   strcmp(output.name, "raw16") == 0 ||
@@ -532,10 +546,8 @@ static int read_frame(int dev, int count)
 			return 0;
 		}
 
-		snprintf(filename, 60, "cap_%ld_video%d_%s_l%d_t%d_%dx%d_frame%d.%s", current_time, dev, output.name, LEFT, TOP, WIDTH, HEIGHT, count, extension);
+		snprintf(filename, sizeof(filename), "cap_%ld_video%d_%s_l%d_t%d_%dx%d_frame%d.%s", current_time, dev, output.name, LEFT, TOP, WIDTH, HEIGHT, count, extension);
 		fprintf(stderr, "File name: %s\n", filename);
-
-		g_fp = fopen(filename, "wb");
 	}
 
 	switch (io) {
@@ -555,6 +567,7 @@ static int read_frame(int dev, int count)
 			pthread_mutex_lock(&frame_lock);
 			if (frame_size == (buffers[index])[0].length) {
 				cur_device = dev;
+				strcpy(cur_filename, filename);
 				memcpy(latest_frame, (buffers[index])[0].start, frame_size);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %zu\n", frame_size, (buffers[index])[0].length);
@@ -585,6 +598,7 @@ static int read_frame(int dev, int count)
 			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
 				cur_device = dev;
+				strcpy(cur_filename, filename);
 				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
@@ -623,6 +637,7 @@ static int read_frame(int dev, int count)
 			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
 				cur_device = dev;
+				strcpy(cur_filename, filename);
 				memcpy(latest_frame, (void *)buf.m.userptr, frame_size);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
@@ -645,6 +660,7 @@ static int read_frame(int dev, int count)
 			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
 				cur_device = dev;
+				strcpy(cur_filename, filename);
 				dmabuf_sync((buffers[index])[buf.index].fd, true);
 				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
 				dmabuf_sync((buffers[index])[buf.index].fd, false);
@@ -719,8 +735,23 @@ void *capture_thread(void *arg) {
 }
 
 void *processing_thread(void *arg) {
-	while (!done_flag) {
-		sem_wait(&sem);  // block until capture_thread finishes
+	for (;;) {
+		struct timespec ts;
+
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 50 * 1000 * 1000;
+		if (ts.tv_nsec >= 1000000000) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000;
+		}
+
+		/* Keep going until capture_thread is done and nothing is pending,
+		 * so the last frame(s) are not lost. */
+		if (sem_timedwait(&sem, &ts)) {
+			if (done_flag)
+				break;
+			continue;
+		}
 
 		pthread_mutex_lock(&frame_lock);
 		// Process latest_frame

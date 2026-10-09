@@ -12,6 +12,10 @@ void convert_bayer_to_rgb(char* bayer,
 	uint32_t mask  = 0x00000000;
 
 	switch (bpp) {
+	case 8:
+		mask  = 0x000000FF;
+		type_code = CV_8UC1; // 8-bit - bayer
+		break;
 	case 10:
 		mask  = 0x000003FF;
 		type_code = CV_16UC1; // 16-bit align - bayer
