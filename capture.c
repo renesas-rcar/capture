@@ -31,6 +31,7 @@
 #include <sys/ioctl.h>
 
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include <linux/videodev2.h>
 #include <linux/fb.h>
@@ -676,7 +677,8 @@ static int read_frame(int dev, int count)
 
 #define max(a,b) (a>b?a:b)
 
-bool done_flag = false;
+/* Set by capture_thread, polled by processing_thread */
+static atomic_bool done_flag = false;
 
 void *capture_thread(void *arg) {
 	unsigned int count = frame_count;
@@ -722,7 +724,7 @@ void *capture_thread(void *arg) {
 			/* EAGAIN - continue select loop. */
 		}
 	}
-	done_flag = true;
+	atomic_store(&done_flag, true);
 
     return NULL;
 }
@@ -742,7 +744,7 @@ void *processing_thread(void *arg) {
 		/* Keep going until capture_thread is done and nothing is pending,
 		 * so the last frame(s) are not lost. */
 		if (sem_timedwait(&sem, &ts)) {
-			if (done_flag)
+			if (atomic_load(&done_flag))
 				break;
 			continue;
 		}
