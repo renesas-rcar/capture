@@ -141,9 +141,19 @@ static long int screensize = 0;
 static char *fbmem = 0;
 static int start_dev = 0;
 
-char *latest_frame = NULL;   // shared buffer
 unsigned long frame_size = 0;
-int cur_device = -1;
+
+/* Double buffer shared by capture and processing threads. frame_lock only
+ * protects the slot bookkeeping below, never a memcpy or process_image(), so
+ * the capture thread is never blocked while a frame is being processed. */
+struct frame_slot {
+	char	*data;
+	int	dev;
+	char	filename[80];	/* output file of this frame */
+};
+static struct frame_slot frame_slots[2];
+static int ready_slot = -1;	/* newest complete frame, not yet taken */
+static int proc_slot = -1;	/* slot being processed */
 
 pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
 sem_t sem;
@@ -156,9 +166,6 @@ static char		   *cmem_name[N_BUFFERS_MAX] = {"/dev/cmem0","/dev/cmem1","/dev/cme
 							"/dev/cmem24","/dev/cmem25","/dev/cmem26","/dev/cmem27","/dev/cmem28","/dev/cmem29","/dev/cmem30","/dev/cmem31"};
 
 FILE *g_fp;
-/* Output file of the frame in latest_frame. Kept with the frame (under
- * frame_lock) so the capture thread cannot change it while it is written. */
-char cur_filename[80];
 unsigned char *g_dst = NULL;
 unsigned char *g_temp = NULL;
 
@@ -184,23 +191,41 @@ static inline unsigned long uSecElapsed(struct timeval *t2, struct timeval *t1)
 	return (t2->tv_sec - t1->tv_sec) * 1000000 + t2->tv_usec - t1->tv_usec;
 }
 
-static void fpsCount(int dev)
+struct fps_stat {
+	unsigned frames;
+	struct timeval frame_time;
+	unsigned long usec;
+};
+
+static void fps_update(struct fps_stat *st, const char *label, int dev)
 {
-	static unsigned frames[N_DEVS_MAX];
-	static struct timeval frame_time[N_DEVS_MAX];
-	static unsigned long usec[N_DEVS_MAX];
 	struct timeval t;
-	int index = dev - start_dev;
 
 	gettimeofday(&t, NULL);
-	usec[index] += frames[index]++ ? uSecElapsed(&t, &frame_time[index]) : 0;
-	frame_time[index] = t;
-	if (usec[index] >= 1000000) {
-		unsigned fps = ((unsigned long long)frames[index] * 10000000 + usec[index] - 1) / usec[index];
-		fprintf(stderr, "%s FPS: %3u.%1u\n", dev_name[dev], fps / 10, fps % 10);
-		usec[index] = 0;
-		frames[index] = 0;
+	st->usec += st->frames++ ? uSecElapsed(&t, &st->frame_time) : 0;
+	st->frame_time = t;
+	if (st->usec >= 1000000) {
+		unsigned fps = ((unsigned long long)st->frames * 10000000 + st->usec - 1) / st->usec;
+		fprintf(stderr, "%s %s FPS: %3u.%1u\n", dev_name[dev], label, fps / 10, fps % 10);
+		st->usec = 0;
+		st->frames = 0;
 	}
+}
+
+/* Frames received from the driver (capture thread) */
+static void fpsCount(int dev)
+{
+	static struct fps_stat stat[N_DEVS_MAX];
+
+	fps_update(&stat[dev - start_dev], "capture", dev);
+}
+
+/* Frames actually processed/displayed (processing thread) */
+static void procFpsCount(int dev)
+{
+	static struct fps_stat stat[N_DEVS_MAX];
+
+	fps_update(&stat[dev - start_dev], "process", dev);
 }
 
 static inline void yuv_to_rgb32(unsigned short y,
@@ -368,7 +393,8 @@ static int is_raw_format(const char *name)
 	return !strncmp(name, "raw", 3) || !strcmp(name, "grey");
 }
 
-static void process_image(const void *p, int size, int dev)
+static void process_image(const void *p, int size, int dev,
+				const char *cur_filename)
 {
 	int index = dev - start_dev;
 
@@ -469,6 +495,30 @@ static void process_image(const void *p, int size, int dev)
 	}
 }
 
+static int frame_begin(void)
+{
+	int slot;
+
+	pthread_mutex_lock(&frame_lock);
+	/* Any slot not being processed; overwrite an unconsumed ready frame. */
+	slot = (proc_slot == 0) ? 1 : 0;
+	if (ready_slot == slot)
+		ready_slot = -1;
+	pthread_mutex_unlock(&frame_lock);
+
+	return slot;
+}
+
+static void frame_end(int slot, int dev, const char *filename)
+{
+	frame_slots[slot].dev = dev;
+	strcpy(frame_slots[slot].filename, filename);
+
+	pthread_mutex_lock(&frame_lock);
+	ready_slot = slot;
+	pthread_mutex_unlock(&frame_lock);
+}
+
 static int read_frame(int dev, int count)
 {
 	struct v4l2_buffer buf;
@@ -511,15 +561,14 @@ static int read_frame(int dev, int count)
 				}
 			}
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == (buffers[index])[0].length) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (buffers[index])[0].start, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (buffers[index])[0].start, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %zu\n", frame_size, (buffers[index])[0].length);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			break;
 
@@ -542,15 +591,14 @@ static int read_frame(int dev, int count)
 			}
 			assert(buf.index < n_buffers[index]);
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (buffers[index])[buf.index].start, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
 				errno_exit("VIDIOC_QBUF");
@@ -581,15 +629,14 @@ static int read_frame(int dev, int count)
 
 			assert(i < n_buffers[index]);
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (void *)buf.m.userptr, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (void *)buf.m.userptr, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
 				errno_exit("VIDIOC_QBUF");
@@ -604,17 +651,16 @@ static int read_frame(int dev, int count)
 			if (-1 == xioctl(fd[dev], VIDIOC_DQBUF, &buf))
 				errno_exit("VIDIOC_DQBUF");
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
+				int slot = frame_begin();
+
 				dmabuf_sync((buffers[index])[buf.index].fd, true);
-				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+				memcpy(frame_slots[slot].data, (buffers[index])[buf.index].start, frame_size);
 				dmabuf_sync((buffers[index])[buf.index].fd, false);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			/* enqueue a buffer */
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
@@ -684,6 +730,7 @@ void *capture_thread(void *arg) {
 void *processing_thread(void *arg) {
 	for (;;) {
 		struct timespec ts;
+		int slot;
 
 		clock_gettime(CLOCK_REALTIME, &ts);
 		ts.tv_nsec += 50 * 1000 * 1000;
@@ -701,9 +748,22 @@ void *processing_thread(void *arg) {
 		}
 
 		pthread_mutex_lock(&frame_lock);
-		// Process latest_frame
-		process_image(latest_frame, frame_size, cur_device);
-		// Example: convert to RGB, run OpenCV, or save to file
+		slot = ready_slot;
+		ready_slot = -1;
+		proc_slot = slot;
+		pthread_mutex_unlock(&frame_lock);
+
+		if (slot < 0)
+			continue;
+
+		process_image(frame_slots[slot].data, frame_size,
+			      frame_slots[slot].dev, frame_slots[slot].filename);
+
+		if (fps_count)
+			procFpsCount(frame_slots[slot].dev);
+
+		pthread_mutex_lock(&frame_lock);
+		proc_slot = -1;
 		pthread_mutex_unlock(&frame_lock);
 	}
 
@@ -715,15 +775,20 @@ static void mainloop(int start_dev)
 	pthread_t cap_tid, proc_tid;
 	sem_init(&sem, 0, 0);
 
-    /* frame_size was already set by init_device() from the driver-negotiated
-     * fmt.fmt.pix.sizeimage; just allocate the shared buffer here. */
-    latest_frame = malloc(frame_size);
+	/* frame_size was already set by init_device() from the driver-negotiated
+	* fmt.fmt.pix.sizeimage; just allocate the shared buffer here. */
+	frame_slots[0].data = malloc(frame_size);
+	frame_slots[1].data = malloc(frame_size);
+	if (!frame_slots[0].data || !frame_slots[1].data) {
+		fprintf(stderr, "Out of memory\n");
+		exit(EXIT_FAILURE);
+	}
 
-    pthread_create(&cap_tid, NULL, capture_thread, NULL);
-    pthread_create(&proc_tid, NULL, processing_thread, NULL);
+	pthread_create(&cap_tid, NULL, capture_thread, NULL);
+	pthread_create(&proc_tid, NULL, processing_thread, NULL);
 
-    pthread_join(cap_tid, NULL);
-    pthread_join(proc_tid, NULL);
+	pthread_join(cap_tid, NULL);
+	pthread_join(proc_tid, NULL);
 
 	sem_destroy(&sem);
 }
