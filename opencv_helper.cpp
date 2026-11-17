@@ -1,5 +1,6 @@
 #include <opencv2/opencv.hpp>
 #include <stdint.h>
+#include "opencv_helper.h"
 
 using namespace cv;
 
@@ -7,7 +8,7 @@ extern "C" {
 
 void convert_bayer_to_rgb(char* bayer,
                                      int width, int height,
-                                     int bpp, char* output) {
+                                     int bpp, int pattern, char* output) {
 	int type_code = 0;
 	uint32_t mask  = 0x00000000;
 
@@ -56,6 +57,8 @@ void convert_bayer_to_rgb(char* bayer,
 
 	// Select Bayer pattern
     int code = cv::COLOR_BayerRGGB2BGR;
+	if (pattern == BAYER_GREY)
+		code = cv::COLOR_GRAY2BGR;
 
     // Convert to type_code's bit-depth BGR
     cv::Mat bgr;

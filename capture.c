@@ -93,6 +93,7 @@ struct fmt_info {
 };
 struct fmt_info formats[] = {
     { .name = "raw8", .pixelformat = V4L2_PIX_FMT_SRGGB8, .fourcc = DRM_FORMAT_R8, .cpp = 1, .bpp = 8 },
+    { .name = "grey", .pixelformat = V4L2_PIX_FMT_GREY, .fourcc = DRM_FORMAT_R8, .cpp = 1, .bpp = 8 },
     { .name = "raw10", .pixelformat = V4L2_PIX_FMT_SRGGB10,   .fourcc = DRM_FORMAT_R10, .cpp = 2, .bpp = 10 },
     { .name = "raw12", .pixelformat = V4L2_PIX_FMT_SRGGB12,   .fourcc = DRM_FORMAT_R12, .cpp = 2, .bpp = 12 },
     { .name = "raw14", .pixelformat = V4L2_PIX_FMT_SRGGB14,   .fourcc = DRM_FORMAT_R14, .cpp = 2, .bpp = 14 },
@@ -362,20 +363,17 @@ static void Conv_ARGB88882RGB888(unsigned char *argb8888, unsigned char *xrgb888
 	}
 }
 
+static int is_raw_format(const char *name)
+{
+	return !strncmp(name, "raw", 3) || !strcmp(name, "grey");
+}
+
 static void process_image(const void *p, int size, int dev)
 {
 	int index = dev - start_dev;
 
 	if (out_buf) {
-		if (strcmp(output.name, "rgb32") != 0 &&
-			strcmp(output.name, "raw8") != 0 &&
-			strcmp(output.name, "raw10") != 0 &&
-			strcmp(output.name, "raw12") != 0 &&
-			strcmp(output.name, "raw14") != 0 &&
-			strcmp(output.name, "raw16") != 0 &&
-			strcmp(output.name, "raw20") != 0 &&
-			strcmp(output.name, "raw24") != 0 &&
-			strcmp(output.name, "raw28") != 0) {
+		if (strcmp(output.name, "rgb32") != 0 && !is_raw_format(output.name)) {
 			fprintf(stderr, "format not supported to output to file\n");
 			return;
 		}
@@ -421,15 +419,7 @@ static void process_image(const void *p, int size, int dev)
 	}
 
 	if (out_fb) {
-		if (strcmp(output.name, "rgb32") == 0 ||
-			strcmp(output.name, "raw8") == 0 ||
-			strcmp(output.name, "raw10") == 0 ||
-			strcmp(output.name, "raw12") == 0 ||
-			strcmp(output.name, "raw14") == 0 ||
-			strcmp(output.name, "raw16") == 0 ||
-			strcmp(output.name, "raw20") == 0 ||
-			strcmp(output.name, "raw24") == 0 ||
-			strcmp(output.name, "raw28") == 0) {
+		if (strcmp(output.name, "rgb32") == 0 || is_raw_format(output.name)) {
 			int i;
 			int offset = (WIDTH*4)*(index%(n_devs > 4 ? 4 : 2)) + (HEIGHT*modeset_list->stride)*(index/(n_devs > 4 ? 4 : 2));
 			unsigned char *fbp = (unsigned char *)modeset_list->map + offset;
@@ -438,7 +428,8 @@ static void process_image(const void *p, int size, int dev)
 			if (!buf_rgb)
 				exit(EXIT_FAILURE);
 
-			convert_bayer_to_rgb(buf, WIDTH, HEIGHT, output.bpp, buf_rgb);
+			convert_bayer_to_rgb(buf, WIDTH, HEIGHT, output.bpp,
+					!strcmp(output.name, "grey") ? BAYER_GREY : BAYER_RGGB, buf_rgb);
 
 			char* tmp_buf = buf_rgb;
 			for (i = 0; i < HEIGHT; i++) {
@@ -472,43 +463,6 @@ static void process_image(const void *p, int size, int dev)
 				fbp += finfo.line_length;
 				buf += (WIDTH*2);
 			}
-		} else if (strcmp(output.name, "bggr8") == 0) {
-		} else if (strcmp(output.name, "bggr12") == 0) {
-			int i, j, k;
-			unsigned char *fbp = (unsigned char *)fbmem;
-			char *buf = (char *)p;
-
-			for (i = 0; i < HEIGHT; i++) {
-				k = 0;
-				for (j = 0; j < WIDTH; j+=3) {
-					if (i & 1) {
-						/* GR row */
-						fbp[k++] = buf[j-WIDTH]; //B
-						fbp[k++] = buf[j+0]; //G
-						fbp[k++] = buf[j+1]; //R
-						fbp[k++] = 0; //A
-
-						fbp[k++] = buf[j-WIDTH]; //B
-						fbp[k++] = buf[j+0]; //G
-						fbp[k++] = buf[j+1]; //R
-						fbp[k++] = 0; //A
-					} else {
-						/* BG row */
-						fbp[k++] = buf[j+0]; //B
-						fbp[k++] = buf[j+1]; //G
-						fbp[k++] = buf[j+WIDTH+1]; //R
-						fbp[k++] = 0; //A
-
-						fbp[k++] = buf[j+0]; //B
-						fbp[k++] = buf[j+1]; //G
-						fbp[k++] = buf[j+WIDTH+1]; //R
-						fbp[k++] = 0; //A
-					}
-				}
-
-				fbp += finfo.line_length;
-				buf += WIDTH;
-			}
 		} else {
 			fprintf(stderr, "format not supported to stream to Framebuffer\n");
 		}
@@ -531,14 +485,7 @@ static int read_frame(int dev, int count)
 		if (strcmp(output.name, "rgb32") == 0) {
 			extension = "ppm";
 
-		} else if (strcmp(output.name, "raw8") == 0 ||
-				   strcmp(output.name, "raw10") == 0 ||
-				   strcmp(output.name, "raw12") == 0 ||
-				   strcmp(output.name, "raw14") == 0 ||
-				   strcmp(output.name, "raw16") == 0 ||
-				   strcmp(output.name, "raw20") == 0 ||
-				   strcmp(output.name, "raw24") == 0 ||
-				   strcmp(output.name, "raw28") == 0) {
+		} else if (is_raw_format(output.name)) {
 			extension = "raw";
 		}
 		else {
@@ -1635,7 +1582,7 @@ static void usage(FILE *fp, char **argv)
 		 "-a | --dmabuf	   Use dmabuf allocated buffers\n"
 		 "-o | --output	   Outputs stream to stdout\n"
 		 "-F | --output_fb	   Outputs stream to framebuffer: rcar-du, rcar-vcon [%s]\n"
-		 "-f | --format	   Set pixel format: raw8, raw10, raw12, raw14, raw16, raw20, raw24, raw28, uyvy, yuyv, rgb565, rgb32, nv12, nv16, bggr8, grey [%s]\n"
+		 "-f | --format	   Set pixel format: raw8, raw10, raw12, raw14, raw16, raw20, raw24, raw28, uyvy, yuyv, rgb565, rgb32, nv12, nv16, grey [%s]\n"
 		 "-c | --count	   Number of frames to grab [%i]\n"
 		 "-z | --fps_count	   Enable fps show\n"
 		 "-s | --framerate	   Set framerate\n"
