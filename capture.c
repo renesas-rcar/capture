@@ -447,26 +447,13 @@ static void process_image(const void *p, int size, int dev,
 
 	if (out_fb) {
 		if (strcmp(output.name, "rgb32") == 0 || is_raw_format(output.name)) {
-			int i;
 			int offset = (WIDTH*4)*(index%(n_devs > 4 ? 4 : 2)) + (HEIGHT*modeset_list->stride)*(index/(n_devs > 4 ? 4 : 2));
 			unsigned char *fbp = (unsigned char *)modeset_list->map + offset;
-			char *buf = (char *)p;
-			char *buf_rgb = malloc(WIDTH * HEIGHT * 4);
-			if (!buf_rgb)
-				exit(EXIT_FAILURE);
 
-			convert_bayer_to_rgb(buf, WIDTH, HEIGHT, output.bpp,
-					!strcmp(output.name, "grey") ? BAYER_GREY : BAYER_RGGB, buf_rgb);
-
-			char* tmp_buf = buf_rgb;
-			for (i = 0; i < HEIGHT; i++) {
-				memcpy(fbp, tmp_buf, WIDTH*4);
-				fbp += modeset_list->stride;
-				tmp_buf += (WIDTH*4);
-			}
-
-			free(buf_rgb);
-			buf_rgb = NULL;
+			/* Convert directly into the framebuffer: no temp buffer or row copies */
+			convert_bayer_to_rgb((char *)p, WIDTH, HEIGHT, output.bpp,
+					!strcmp(output.name, "grey") ? BAYER_GREY : BAYER_RGGB,
+					(char *)fbp, modeset_list->stride);
 
 		} else if (strcmp(output.name, "uyvy") == 0) {
 			/* for UYVY from camera: covert UYVY to RGB32 */

@@ -11,8 +11,9 @@ enum bayer_pattern {
 };
 
 void convert_bayer_to_rgb(char* bayer,
-			int width, int height,
-			int bpp, int pattern, char *output);
+                          int width, int height,
+                          int bpp, int pattern,
+                          char *output, int out_stride);
 
 #ifdef __cplusplus
 }

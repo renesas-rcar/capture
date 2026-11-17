@@ -1,90 +1,102 @@
 #include <opencv2/opencv.hpp>
 #include <stdint.h>
+#include <stdio.h>
 #include "opencv_helper.h"
 
 using namespace cv;
 
+/* Reduce a bpp-bit Bayer plane to 8 bit: (v & mask) >> (bpp - 8) */
+template <typename T>
+static void reduce_to_8bit(const cv::Mat& src, cv::Mat& dst, T mask, int shift) {
+	cv::parallel_for_(cv::Range(0, src.rows), [&](const cv::Range& r) {
+		for (int y = r.start; y < r.end; y++) {
+			const T* s = src.ptr<T>(y);
+			uint8_t* d = dst.ptr<uint8_t>(y);
+			for (int x = 0; x < src.cols; x++)
+				d[x] = (uint8_t)((s[x] & mask) >> shift);
+		}
+	});
+}
+
 extern "C" {
 
+
+/* Convert one Bayer/grey frame into BGRA written straight to `output`, which
+ * may have a line stride (e.g. a DRM dumb buffer) larger than width * 4. */
 void convert_bayer_to_rgb(char* bayer,
-                                     int width, int height,
-                                     int bpp, int pattern, char* output) {
-	int type_code = 0;
-	uint32_t mask  = 0x00000000;
+                          int width, int height,
+                          int bpp, int pattern,
+                          char* output, int out_stride) {
+	/* Scratch planes are reused across calls to avoid per-frame allocation */
+	static cv::Mat bayer8, bgr;
+	int type_code;
 
 	switch (bpp) {
 	case 8:
-		mask  = 0x000000FF;
-		type_code = CV_8UC1; // 8-bit - bayer
+		type_code = CV_8UC1;
 		break;
 	case 10:
-		mask  = 0x000003FF;
-		type_code = CV_16UC1; // 16-bit align - bayer
-		break;
 	case 12:
-		mask = 0x00000FFF;
-		type_code = CV_16UC1; // 16-bit align - bayer
-		break;
 	case 14:
-		mask = 0x00003FFF;
-		type_code = CV_16UC1; // 16-bit align - bayer
-		break;
 	case 16:
-		mask = 0x0000FFFF;
-		type_code = CV_16UC1; // 16-bit align - bayer
+		type_code = CV_16UC1; // 16-bit align
 		break;
 	case 20:
-		mask = 0x000FFFFF;
-		type_code = CV_32SC1; // 32-bit align - bayer
-		break;
 	case 24:
-		mask = 0x00FFFFFF;
-		type_code = CV_32SC1; // 32-bit align - bayer
-		break;
 	case 28:
-		mask = 0x0FFFFFFF;
-		type_code = CV_32SC1; // 32-bit align - bayer
+		type_code = CV_32SC1; // 32-bit align
 		break;
 	default:
 		fprintf(stderr, "Unsupported bit-depth %d\n", bpp);
 		return;
 	}
 
-	// Wrap input into cv::Mat
-    cv::Mat bayerMat(height, width, type_code, bayer);
+	static bool threads_set;
 
-	bayerMat &= mask;
+	if (!threads_set) {
+		/* A single thread already sustains 30fps at 4K. More threads only
+		 * spin-wait (CPU load) and compete with the display for DDR bandwidth. */
+		cv::setNumThreads(1);
+		threads_set = true;
+	}
 
-	// Select Bayer pattern
-    int code = cv::COLOR_BayerRGGB2BGR;
-	if (pattern == BAYER_GREY)
-		code = cv::COLOR_GRAY2BGR;
+	cv::Mat src(height, width, type_code, bayer);
+	cv::Mat in8;
 
-    // Convert to type_code's bit-depth BGR
-    cv::Mat bgr;
-    cv::cvtColor(bayerMat, bgr, code);
+	if (bpp == 8) {
+		in8 = src;
+	} else {
+		uint32_t mask = (uint32_t)((1ULL << bpp) - 1);
 
-    // Normalize down to 8-bit for display
-	double scale_factor = (1 << bpp) / 256.0;
-    cv::Mat bgr8;
-    bgr.convertTo(bgr8, CV_8UC3, 1.0 / scale_factor);
+		bayer8.create(height, width, CV_8UC1);
+		if (type_code == CV_16UC1)
+			reduce_to_8bit<uint16_t>(src, bayer8, (uint16_t)mask, bpp - 8);
+		else
+			reduce_to_8bit<uint32_t>(src, bayer8, mask, bpp - 8);
+		in8 = bayer8;
+	}
 
-	// Convert to BGRA (adds alpha channel)
-	cv::Mat bgra;
-	cv::cvtColor(bgr8, bgra, cv::COLOR_BGR2BGRA);
+	cv::Mat dst(height, width, CV_8UC4, output, out_stride);
 
-   // Fill alpha/X channel with 255
-   for (int y = 0; y < height; y++) {
-       cv::Vec4b* row = bgra.ptr<cv::Vec4b>(y);
-       for (int x = 0; x < width; x++) {
-           row[x][3] = 255; // set A=255 or X=0
-       }
-   }
+	if (pattern == BAYER_GREY) {
+		cv::cvtColor(in8, dst, cv::COLOR_GRAY2BGRA);
+	} else {
+		/* Demosaic straight to 4 channels (alpha = 255) in the output,
+		 * skipping the BGR scratch plane and a second full-frame pass. */
+		static bool direct_bgra = true;
 
-    // Copy result to output buffer
-    memcpy(output, bgra.data, width * height * 4);
-
-	return;
+		if (direct_bgra) {
+			try {
+				cv::cvtColor(in8, dst, cv::COLOR_BayerRGGB2BGR, 4);
+			} catch (const cv::Exception &) {
+				direct_bgra = false;
+			}
+		}
+		if (!direct_bgra) {
+			cv::cvtColor(in8, bgr, cv::COLOR_BayerRGGB2BGR);
+			cv::cvtColor(bgr, dst, cv::COLOR_BGR2BGRA);
+		}
+	}
 }
 
 } // extern "C"
