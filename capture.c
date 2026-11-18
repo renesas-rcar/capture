@@ -1264,9 +1264,16 @@ static void open_device(int dev)
 	}
 }
 
+/* /dev/fb0 is only used by the legacy uyvy path; raw/rgb32 draw into the
+ * DRM dumb buffer instead. */
+static int use_fbdev(void)
+{
+	return out_fb && !strcmp(output.name, "uyvy");
+}
+
 static void open_fb(void)
 {
-	if (out_fb) {
+	if (use_fbdev()) {
 		fbfd = open(fbdev_name, O_RDWR, 0);
 		if (-1 == fbfd) {
 			fprintf(stderr, "Cannot open '%s': %d, %s\n",
@@ -1286,16 +1293,18 @@ static void open_fb(void)
 		}
 //		  printf("%dx%d, %dbpp\n", vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
 
-		printf("fb0 Fixed Info:\n"
+		printf("%s Fixed Info:\n"
 				"	%s	@ 0x%lx, len=%d, line=%d bytes,\n",
-			finfo.id,
+			fbdev_name, finfo.id,
 			finfo.smem_start,
 			finfo.smem_len,
 			finfo.line_length);
 
-		printf("   Geometry - %u x %u, %u bpp%s\n",
+		printf("   Geometry - %u x %u (virtual %u x %u), %u bpp%s\n",
 			vinfo.xres,
 			vinfo.yres,
+			vinfo.xres_virtual,
+			vinfo.yres_virtual,
 			vinfo.bits_per_pixel,
 			vinfo.grayscale ? ", greyscale" : "");
 
@@ -1305,7 +1314,7 @@ static void open_fb(void)
 
 		// Map the device to memory
 		fbmem = (char *)mmap(0, screensize, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
-		if (!fbmem) {
+		if (fbmem == MAP_FAILED) {
 			perror("Error: failed to map framebuffer device to memory");
 			exit(EXIT_FAILURE);
 		}
@@ -1314,7 +1323,7 @@ static void open_fb(void)
 
 static void close_fb(void)
 {
-	if (out_fb) {
+	if (use_fbdev()) {
 		munmap(fbmem, screensize);
 		close(fbfd);
 		fbfd = -1;
@@ -1514,6 +1523,27 @@ static int modeset_setup_dev(int fd, drmModeRes *res, drmModeConnector *conn,
 	}
 
 	return 0;
+}
+
+/* Frames are drawn into modeset_list (head), so move the connector with the
+ * largest mode there instead of relying on connector enumeration order. */
+static void modeset_select_largest(void)
+{
+	struct modeset_dev *best = modeset_list, *prev = NULL, *iter, *iter_prev;
+
+	for (iter_prev = NULL, iter = modeset_list; iter; iter_prev = iter, iter = iter->next) {
+		if ((unsigned long)iter->width * iter->height >
+		    (unsigned long)best->width * best->height) {
+			best = iter;
+			prev = iter_prev;
+		}
+	}
+
+	if (best && prev) {
+		prev->next = best->next;
+		best->next = modeset_list;
+		modeset_list = best;
+	}
 }
 
 static int modeset_prepare(int fd)
@@ -1850,6 +1880,7 @@ int main(int argc, char **argv)
 		ret = modeset_prepare(fd);
 		if (ret)
 			goto out_close;
+		modeset_select_largest();
 
 		/* perform actual modesetting on each found connector+CRTC */
 		for (iter = modeset_list; iter; iter = iter->next) {
@@ -1860,13 +1891,16 @@ int main(int argc, char **argv)
 				fprintf(stderr, "cannot set CRTC for connector %u (%d): %m\n",
 					iter->conn, errno);
 		}
+
+		if (modeset_list)
+			printf("DRM display: connector %u, %u x %u, stride %u bytes (%s)\n",
+				modeset_list->conn, modeset_list->width, modeset_list->height,
+				modeset_list->stride, drmdev_name);
 	}
 
-	if (out_fb)
-		open_fb();
+	open_fb();
 	mainloop(start_dev);
-	if (out_fb)
-		close_fb();
+	close_fb();
 
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
 		stop_capturing(dev);
