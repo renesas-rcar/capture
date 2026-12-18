@@ -9,8 +9,8 @@
 # the Free Software Foundation; either version 2 of the License.
 #
 
-CFLAGS  = -Wall -O0 -g
-CXXFLAGS = -Wall -O0 -g
+CFLAGS  = -Wall -O2 -g
+CXXFLAGS = -Wall -O2 -g
 PKGCONFIG = pkg-config
 
 DGB_FLAGS = -DENABLE_CMEM_AREA_INIT

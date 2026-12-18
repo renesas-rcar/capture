@@ -31,6 +31,7 @@
 #include <sys/ioctl.h>
 
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include <linux/videodev2.h>
 #include <linux/fb.h>
@@ -93,6 +94,7 @@ struct fmt_info {
 };
 struct fmt_info formats[] = {
     { .name = "raw8", .pixelformat = V4L2_PIX_FMT_SRGGB8, .fourcc = DRM_FORMAT_R8, .cpp = 1, .bpp = 8 },
+    { .name = "grey", .pixelformat = V4L2_PIX_FMT_GREY, .fourcc = DRM_FORMAT_R8, .cpp = 1, .bpp = 8 },
     { .name = "raw10", .pixelformat = V4L2_PIX_FMT_SRGGB10,   .fourcc = DRM_FORMAT_R10, .cpp = 2, .bpp = 10 },
     { .name = "raw12", .pixelformat = V4L2_PIX_FMT_SRGGB12,   .fourcc = DRM_FORMAT_R12, .cpp = 2, .bpp = 12 },
     { .name = "raw14", .pixelformat = V4L2_PIX_FMT_SRGGB14,   .fourcc = DRM_FORMAT_R14, .cpp = 2, .bpp = 14 },
@@ -140,9 +142,19 @@ static long int screensize = 0;
 static char *fbmem = 0;
 static int start_dev = 0;
 
-char *latest_frame = NULL;   // shared buffer
 unsigned long frame_size = 0;
-int cur_device = -1;
+
+/* Double buffer shared by capture and processing threads. frame_lock only
+ * protects the slot bookkeeping below, never a memcpy or process_image(), so
+ * the capture thread is never blocked while a frame is being processed. */
+struct frame_slot {
+	char	*data;
+	int	dev;
+	char	filename[80];	/* output file of this frame */
+};
+static struct frame_slot frame_slots[2];
+static int ready_slot = -1;	/* newest complete frame, not yet taken */
+static int proc_slot = -1;	/* slot being processed */
 
 pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
 sem_t sem;
@@ -155,9 +167,6 @@ static char		   *cmem_name[N_BUFFERS_MAX] = {"/dev/cmem0","/dev/cmem1","/dev/cme
 							"/dev/cmem24","/dev/cmem25","/dev/cmem26","/dev/cmem27","/dev/cmem28","/dev/cmem29","/dev/cmem30","/dev/cmem31"};
 
 FILE *g_fp;
-/* Output file of the frame in latest_frame. Kept with the frame (under
- * frame_lock) so the capture thread cannot change it while it is written. */
-char cur_filename[80];
 unsigned char *g_dst = NULL;
 unsigned char *g_temp = NULL;
 
@@ -183,23 +192,41 @@ static inline unsigned long uSecElapsed(struct timeval *t2, struct timeval *t1)
 	return (t2->tv_sec - t1->tv_sec) * 1000000 + t2->tv_usec - t1->tv_usec;
 }
 
-static void fpsCount(int dev)
+struct fps_stat {
+	unsigned frames;
+	struct timeval frame_time;
+	unsigned long usec;
+};
+
+static void fps_update(struct fps_stat *st, const char *label, int dev)
 {
-	static unsigned frames[N_DEVS_MAX];
-	static struct timeval frame_time[N_DEVS_MAX];
-	static unsigned long usec[N_DEVS_MAX];
 	struct timeval t;
-	int index = dev - start_dev;
 
 	gettimeofday(&t, NULL);
-	usec[index] += frames[index]++ ? uSecElapsed(&t, &frame_time[index]) : 0;
-	frame_time[index] = t;
-	if (usec[index] >= 1000000) {
-		unsigned fps = ((unsigned long long)frames[index] * 10000000 + usec[index] - 1) / usec[index];
-		fprintf(stderr, "%s FPS: %3u.%1u\n", dev_name[dev], fps / 10, fps % 10);
-		usec[index] = 0;
-		frames[index] = 0;
+	st->usec += st->frames++ ? uSecElapsed(&t, &st->frame_time) : 0;
+	st->frame_time = t;
+	if (st->usec >= 1000000) {
+		unsigned fps = ((unsigned long long)st->frames * 10000000 + st->usec - 1) / st->usec;
+		fprintf(stderr, "%s %s FPS: %3u.%1u\n", dev_name[dev], label, fps / 10, fps % 10);
+		st->usec = 0;
+		st->frames = 0;
 	}
+}
+
+/* Frames received from the driver (capture thread) */
+static void fpsCount(int dev)
+{
+	static struct fps_stat stat[N_DEVS_MAX];
+
+	fps_update(&stat[dev - start_dev], "capture", dev);
+}
+
+/* Frames actually processed/displayed (processing thread) */
+static void procFpsCount(int dev)
+{
+	static struct fps_stat stat[N_DEVS_MAX];
+
+	fps_update(&stat[dev - start_dev], "process", dev);
 }
 
 static inline void yuv_to_rgb32(unsigned short y,
@@ -362,20 +389,18 @@ static void Conv_ARGB88882RGB888(unsigned char *argb8888, unsigned char *xrgb888
 	}
 }
 
-static void process_image(const void *p, int size, int dev)
+static int is_raw_format(const char *name)
+{
+	return !strncmp(name, "raw", 3) || !strcmp(name, "grey");
+}
+
+static void process_image(const void *p, int size, int dev,
+				const char *cur_filename)
 {
 	int index = dev - start_dev;
 
 	if (out_buf) {
-		if (strcmp(output.name, "rgb32") != 0 &&
-			strcmp(output.name, "raw8") != 0 &&
-			strcmp(output.name, "raw10") != 0 &&
-			strcmp(output.name, "raw12") != 0 &&
-			strcmp(output.name, "raw14") != 0 &&
-			strcmp(output.name, "raw16") != 0 &&
-			strcmp(output.name, "raw20") != 0 &&
-			strcmp(output.name, "raw24") != 0 &&
-			strcmp(output.name, "raw28") != 0) {
+		if (strcmp(output.name, "rgb32") != 0 && !is_raw_format(output.name)) {
 			fprintf(stderr, "format not supported to output to file\n");
 			return;
 		}
@@ -421,34 +446,14 @@ static void process_image(const void *p, int size, int dev)
 	}
 
 	if (out_fb) {
-		if (strcmp(output.name, "rgb32") == 0 ||
-			strcmp(output.name, "raw8") == 0 ||
-			strcmp(output.name, "raw10") == 0 ||
-			strcmp(output.name, "raw12") == 0 ||
-			strcmp(output.name, "raw14") == 0 ||
-			strcmp(output.name, "raw16") == 0 ||
-			strcmp(output.name, "raw20") == 0 ||
-			strcmp(output.name, "raw24") == 0 ||
-			strcmp(output.name, "raw28") == 0) {
-			int i;
+		if (strcmp(output.name, "rgb32") == 0 || is_raw_format(output.name)) {
 			int offset = (WIDTH*4)*(index%(n_devs > 4 ? 4 : 2)) + (HEIGHT*modeset_list->stride)*(index/(n_devs > 4 ? 4 : 2));
 			unsigned char *fbp = (unsigned char *)modeset_list->map + offset;
-			char *buf = (char *)p;
-			char *buf_rgb = malloc(WIDTH * HEIGHT * 4);
-			if (!buf_rgb)
-				exit(EXIT_FAILURE);
 
-			convert_bayer_to_rgb(buf, WIDTH, HEIGHT, output.bpp, buf_rgb);
-
-			char* tmp_buf = buf_rgb;
-			for (i = 0; i < HEIGHT; i++) {
-				memcpy(fbp, tmp_buf, WIDTH*4);
-				fbp += modeset_list->stride;
-				tmp_buf += (WIDTH*4);
-			}
-
-			free(buf_rgb);
-			buf_rgb = NULL;
+			/* Convert directly into the framebuffer: no temp buffer or row copies */
+			convert_bayer_to_rgb((char *)p, WIDTH, HEIGHT, output.bpp,
+					!strcmp(output.name, "grey") ? BAYER_GREY : BAYER_RGGB,
+					(char *)fbp, modeset_list->stride);
 
 		} else if (strcmp(output.name, "uyvy") == 0) {
 			/* for UYVY from camera: covert UYVY to RGB32 */
@@ -472,47 +477,34 @@ static void process_image(const void *p, int size, int dev)
 				fbp += finfo.line_length;
 				buf += (WIDTH*2);
 			}
-		} else if (strcmp(output.name, "bggr8") == 0) {
-		} else if (strcmp(output.name, "bggr12") == 0) {
-			int i, j, k;
-			unsigned char *fbp = (unsigned char *)fbmem;
-			char *buf = (char *)p;
-
-			for (i = 0; i < HEIGHT; i++) {
-				k = 0;
-				for (j = 0; j < WIDTH; j+=3) {
-					if (i & 1) {
-						/* GR row */
-						fbp[k++] = buf[j-WIDTH]; //B
-						fbp[k++] = buf[j+0]; //G
-						fbp[k++] = buf[j+1]; //R
-						fbp[k++] = 0; //A
-
-						fbp[k++] = buf[j-WIDTH]; //B
-						fbp[k++] = buf[j+0]; //G
-						fbp[k++] = buf[j+1]; //R
-						fbp[k++] = 0; //A
-					} else {
-						/* BG row */
-						fbp[k++] = buf[j+0]; //B
-						fbp[k++] = buf[j+1]; //G
-						fbp[k++] = buf[j+WIDTH+1]; //R
-						fbp[k++] = 0; //A
-
-						fbp[k++] = buf[j+0]; //B
-						fbp[k++] = buf[j+1]; //G
-						fbp[k++] = buf[j+WIDTH+1]; //R
-						fbp[k++] = 0; //A
-					}
-				}
-
-				fbp += finfo.line_length;
-				buf += WIDTH;
-			}
 		} else {
 			fprintf(stderr, "format not supported to stream to Framebuffer\n");
 		}
 	}
+}
+
+static int frame_begin(void)
+{
+	int slot;
+
+	pthread_mutex_lock(&frame_lock);
+	/* Any slot not being processed; overwrite an unconsumed ready frame. */
+	slot = (proc_slot == 0) ? 1 : 0;
+	if (ready_slot == slot)
+		ready_slot = -1;
+	pthread_mutex_unlock(&frame_lock);
+
+	return slot;
+}
+
+static void frame_end(int slot, int dev, const char *filename)
+{
+	frame_slots[slot].dev = dev;
+	strcpy(frame_slots[slot].filename, filename);
+
+	pthread_mutex_lock(&frame_lock);
+	ready_slot = slot;
+	pthread_mutex_unlock(&frame_lock);
 }
 
 static int read_frame(int dev, int count)
@@ -531,14 +523,7 @@ static int read_frame(int dev, int count)
 		if (strcmp(output.name, "rgb32") == 0) {
 			extension = "ppm";
 
-		} else if (strcmp(output.name, "raw8") == 0 ||
-				   strcmp(output.name, "raw10") == 0 ||
-				   strcmp(output.name, "raw12") == 0 ||
-				   strcmp(output.name, "raw14") == 0 ||
-				   strcmp(output.name, "raw16") == 0 ||
-				   strcmp(output.name, "raw20") == 0 ||
-				   strcmp(output.name, "raw24") == 0 ||
-				   strcmp(output.name, "raw28") == 0) {
+		} else if (is_raw_format(output.name)) {
 			extension = "raw";
 		}
 		else {
@@ -564,15 +549,14 @@ static int read_frame(int dev, int count)
 				}
 			}
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == (buffers[index])[0].length) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (buffers[index])[0].start, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (buffers[index])[0].start, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %zu\n", frame_size, (buffers[index])[0].length);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			break;
 
@@ -595,15 +579,14 @@ static int read_frame(int dev, int count)
 			}
 			assert(buf.index < n_buffers[index]);
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (buffers[index])[buf.index].start, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
 				errno_exit("VIDIOC_QBUF");
@@ -634,15 +617,14 @@ static int read_frame(int dev, int count)
 
 			assert(i < n_buffers[index]);
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
-				memcpy(latest_frame, (void *)buf.m.userptr, frame_size);
+				int slot = frame_begin();
+
+				memcpy(frame_slots[slot].data, (void *)buf.m.userptr, frame_size);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
 				errno_exit("VIDIOC_QBUF");
@@ -657,17 +639,16 @@ static int read_frame(int dev, int count)
 			if (-1 == xioctl(fd[dev], VIDIOC_DQBUF, &buf))
 				errno_exit("VIDIOC_DQBUF");
 
-			pthread_mutex_lock(&frame_lock);
 			if (frame_size == buf.bytesused) {
-				cur_device = dev;
-				strcpy(cur_filename, filename);
+				int slot = frame_begin();
+
 				dmabuf_sync((buffers[index])[buf.index].fd, true);
-				memcpy(latest_frame, (buffers[index])[buf.index].start, frame_size);
+				memcpy(frame_slots[slot].data, (buffers[index])[buf.index].start, frame_size);
 				dmabuf_sync((buffers[index])[buf.index].fd, false);
+				frame_end(slot, dev, filename);
 			} else {
 				fprintf(stderr, "frame size mismatch: expected %lu, got %u\n", frame_size, buf.bytesused);
 			}
-			pthread_mutex_unlock(&frame_lock);
 
 			/* enqueue a buffer */
 			if (-1 == xioctl(fd[dev], VIDIOC_QBUF, &buf))
@@ -683,7 +664,8 @@ static int read_frame(int dev, int count)
 
 #define max(a,b) (a>b?a:b)
 
-bool done_flag = false;
+/* Set by capture_thread, polled by processing_thread */
+static atomic_bool done_flag = false;
 
 void *capture_thread(void *arg) {
 	unsigned int count = frame_count;
@@ -729,7 +711,7 @@ void *capture_thread(void *arg) {
 			/* EAGAIN - continue select loop. */
 		}
 	}
-	done_flag = true;
+	atomic_store(&done_flag, true);
 
     return NULL;
 }
@@ -737,6 +719,7 @@ void *capture_thread(void *arg) {
 void *processing_thread(void *arg) {
 	for (;;) {
 		struct timespec ts;
+		int slot;
 
 		clock_gettime(CLOCK_REALTIME, &ts);
 		ts.tv_nsec += 50 * 1000 * 1000;
@@ -748,15 +731,28 @@ void *processing_thread(void *arg) {
 		/* Keep going until capture_thread is done and nothing is pending,
 		 * so the last frame(s) are not lost. */
 		if (sem_timedwait(&sem, &ts)) {
-			if (done_flag)
+			if (atomic_load(&done_flag))
 				break;
 			continue;
 		}
 
 		pthread_mutex_lock(&frame_lock);
-		// Process latest_frame
-		process_image(latest_frame, frame_size, cur_device);
-		// Example: convert to RGB, run OpenCV, or save to file
+		slot = ready_slot;
+		ready_slot = -1;
+		proc_slot = slot;
+		pthread_mutex_unlock(&frame_lock);
+
+		if (slot < 0)
+			continue;
+
+		process_image(frame_slots[slot].data, frame_size,
+			      frame_slots[slot].dev, frame_slots[slot].filename);
+
+		if (fps_count)
+			procFpsCount(frame_slots[slot].dev);
+
+		pthread_mutex_lock(&frame_lock);
+		proc_slot = -1;
 		pthread_mutex_unlock(&frame_lock);
 	}
 
@@ -768,15 +764,20 @@ static void mainloop(int start_dev)
 	pthread_t cap_tid, proc_tid;
 	sem_init(&sem, 0, 0);
 
-    /* frame_size was already set by init_device() from the driver-negotiated
-     * fmt.fmt.pix.sizeimage; just allocate the shared buffer here. */
-    latest_frame = malloc(frame_size);
+	/* frame_size was already set by init_device() from the driver-negotiated
+	* fmt.fmt.pix.sizeimage; just allocate the shared buffer here. */
+	frame_slots[0].data = malloc(frame_size);
+	frame_slots[1].data = malloc(frame_size);
+	if (!frame_slots[0].data || !frame_slots[1].data) {
+		fprintf(stderr, "Out of memory\n");
+		exit(EXIT_FAILURE);
+	}
 
-    pthread_create(&cap_tid, NULL, capture_thread, NULL);
-    pthread_create(&proc_tid, NULL, processing_thread, NULL);
+	pthread_create(&cap_tid, NULL, capture_thread, NULL);
+	pthread_create(&proc_tid, NULL, processing_thread, NULL);
 
-    pthread_join(cap_tid, NULL);
-    pthread_join(proc_tid, NULL);
+	pthread_join(cap_tid, NULL);
+	pthread_join(proc_tid, NULL);
 
 	sem_destroy(&sem);
 }
@@ -1263,9 +1264,16 @@ static void open_device(int dev)
 	}
 }
 
+/* /dev/fb0 is only used by the legacy uyvy path; raw/rgb32 draw into the
+ * DRM dumb buffer instead. */
+static int use_fbdev(void)
+{
+	return out_fb && !strcmp(output.name, "uyvy");
+}
+
 static void open_fb(void)
 {
-	if (out_fb) {
+	if (use_fbdev()) {
 		fbfd = open(fbdev_name, O_RDWR, 0);
 		if (-1 == fbfd) {
 			fprintf(stderr, "Cannot open '%s': %d, %s\n",
@@ -1285,16 +1293,18 @@ static void open_fb(void)
 		}
 //		  printf("%dx%d, %dbpp\n", vinfo.xres, vinfo.yres, vinfo.bits_per_pixel);
 
-		printf("fb0 Fixed Info:\n"
+		printf("%s Fixed Info:\n"
 				"	%s	@ 0x%lx, len=%d, line=%d bytes,\n",
-			finfo.id,
+			fbdev_name, finfo.id,
 			finfo.smem_start,
 			finfo.smem_len,
 			finfo.line_length);
 
-		printf("   Geometry - %u x %u, %u bpp%s\n",
+		printf("   Geometry - %u x %u (virtual %u x %u), %u bpp%s\n",
 			vinfo.xres,
 			vinfo.yres,
+			vinfo.xres_virtual,
+			vinfo.yres_virtual,
 			vinfo.bits_per_pixel,
 			vinfo.grayscale ? ", greyscale" : "");
 
@@ -1304,7 +1314,7 @@ static void open_fb(void)
 
 		// Map the device to memory
 		fbmem = (char *)mmap(0, screensize, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
-		if (!fbmem) {
+		if (fbmem == MAP_FAILED) {
 			perror("Error: failed to map framebuffer device to memory");
 			exit(EXIT_FAILURE);
 		}
@@ -1313,7 +1323,7 @@ static void open_fb(void)
 
 static void close_fb(void)
 {
-	if (out_fb) {
+	if (use_fbdev()) {
 		munmap(fbmem, screensize);
 		close(fbfd);
 		fbfd = -1;
@@ -1515,6 +1525,27 @@ static int modeset_setup_dev(int fd, drmModeRes *res, drmModeConnector *conn,
 	return 0;
 }
 
+/* Frames are drawn into modeset_list (head), so move the connector with the
+ * largest mode there instead of relying on connector enumeration order. */
+static void modeset_select_largest(void)
+{
+	struct modeset_dev *best = modeset_list, *prev = NULL, *iter, *iter_prev;
+
+	for (iter_prev = NULL, iter = modeset_list; iter; iter_prev = iter, iter = iter->next) {
+		if ((unsigned long)iter->width * iter->height >
+		    (unsigned long)best->width * best->height) {
+			best = iter;
+			prev = iter_prev;
+		}
+	}
+
+	if (best && prev) {
+		prev->next = best->next;
+		best->next = modeset_list;
+		modeset_list = best;
+	}
+}
+
 static int modeset_prepare(int fd)
 {
 	drmModeRes *res;
@@ -1635,7 +1666,7 @@ static void usage(FILE *fp, char **argv)
 		 "-a | --dmabuf	   Use dmabuf allocated buffers\n"
 		 "-o | --output	   Outputs stream to stdout\n"
 		 "-F | --output_fb	   Outputs stream to framebuffer: rcar-du, rcar-vcon [%s]\n"
-		 "-f | --format	   Set pixel format: raw8, raw10, raw12, raw14, raw16, raw20, raw24, raw28, uyvy, yuyv, rgb565, rgb32, nv12, nv16, bggr8, grey [%s]\n"
+		 "-f | --format	   Set pixel format: raw8, raw10, raw12, raw14, raw16, raw20, raw24, raw28, uyvy, yuyv, rgb565, rgb32, nv12, nv16, grey [%s]\n"
 		 "-c | --count	   Number of frames to grab [%i]\n"
 		 "-z | --fps_count	   Enable fps show\n"
 		 "-s | --framerate	   Set framerate\n"
@@ -1849,6 +1880,7 @@ int main(int argc, char **argv)
 		ret = modeset_prepare(fd);
 		if (ret)
 			goto out_close;
+		modeset_select_largest();
 
 		/* perform actual modesetting on each found connector+CRTC */
 		for (iter = modeset_list; iter; iter = iter->next) {
@@ -1859,13 +1891,16 @@ int main(int argc, char **argv)
 				fprintf(stderr, "cannot set CRTC for connector %u (%d): %m\n",
 					iter->conn, errno);
 		}
+
+		if (modeset_list)
+			printf("DRM display: connector %u, %u x %u, stride %u bytes (%s)\n",
+				modeset_list->conn, modeset_list->width, modeset_list->height,
+				modeset_list->stride, drmdev_name);
 	}
 
-	if (out_fb)
-		open_fb();
+	open_fb();
 	mainloop(start_dev);
-	if (out_fb)
-		close_fb();
+	close_fb();
 
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
 		stop_capturing(dev);
