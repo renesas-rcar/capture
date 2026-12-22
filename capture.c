@@ -681,7 +681,8 @@ void *capture_thread(void *arg) {
 			FD_ZERO(&fds);
 
 			for (dev = start_dev; dev < start_dev+n_devs; dev++)
-				FD_SET(fd[dev], &fds);
+				if (fd[dev] >= 0)
+					FD_SET(fd[dev], &fds);
 			/* Timeout. */
 			tv.tv_sec = timeout;
 			tv.tv_usec = 0;
@@ -701,7 +702,7 @@ void *capture_thread(void *arg) {
 
 			r = 0;
 			for (dev = start_dev; dev < start_dev+n_devs; dev++) {
-				if (FD_ISSET(fd[dev], &fds))
+				if (fd[dev] >= 0 && FD_ISSET(fd[dev], &fds))
 					r += read_frame(dev, frame_count - count);
 			}
 			if (r) {
@@ -801,7 +802,14 @@ static void stop_capturing(int dev)
 	}
 }
 
-static void start_capturing(int dev)
+static int streamon_failed(int dev)
+{
+	fprintf(stderr, "%s: VIDIOC_STREAMON error %d, %s: skip this camera\n",
+		dev_name[dev], errno, strerror(errno));
+	return -1;
+}
+
+static int start_capturing(int dev)
 {
 	unsigned int i;
 	enum v4l2_buf_type type;
@@ -826,7 +834,7 @@ static void start_capturing(int dev)
 			}
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 			break;
 
 		case IO_METHOD_USERPTR:
@@ -845,7 +853,7 @@ static void start_capturing(int dev)
 			}
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 			break;
 		case IO_METHOD_DMABUF:
 			/* enque dmabufs into v4l2 device */
@@ -866,10 +874,12 @@ static void start_capturing(int dev)
 			/* start v4l2 device */
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 
 			break;
 	}
+
+	return 0;
 }
 
 static void uninit_device(int dev)
@@ -1717,7 +1727,7 @@ int extractNumber(const char* str) {
 
 int main(int argc, char **argv)
 {
-	int dev;
+	int dev, n_active = 0;
 	dev_name[0] = "/dev/video0";
 	fbdev_name = "/dev/fb0";
 	format_name = "uyvy";
@@ -1860,11 +1870,30 @@ int main(int argc, char **argv)
 		cmem = 0;
 	}
 
-	/* Init Video Capture */
+	/*
+	 * Init Video Capture, a camera that fails to start is skipped. Close it
+	 * only after the others started: the deserializer keeps its links up
+	 * while a video node is open.
+	 */
+	int skipped[N_DEVS_MAX] = {0};
+
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
 		open_device(dev);
 		init_device(dev);
-		start_capturing(dev);
+		if (start_capturing(dev)) {
+			uninit_device(dev);
+			skipped[dev] = 1;
+			continue;
+		}
+		n_active++;
+	}
+	for (dev = start_dev; dev < start_dev+n_devs; dev++)
+		if (skipped[dev])
+			close_device(dev);
+
+	if (!n_active) {
+		fprintf(stderr, "No camera started\n");
+		exit(EXIT_FAILURE);
 	}
 
 	if (out_fb) {
@@ -1903,6 +1932,8 @@ int main(int argc, char **argv)
 	close_fb();
 
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
+		if (skipped[dev])
+			continue;
 		stop_capturing(dev);
 		uninit_device(dev);
 		close_device(dev);
