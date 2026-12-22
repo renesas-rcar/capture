@@ -26,14 +26,18 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdatomic.h>
 
 #include <linux/videodev2.h>
+#include <linux/media.h>
+#include <linux/v4l2-subdev.h>
 #include <linux/fb.h>
 
 #include <xf86drm.h>
@@ -681,7 +685,8 @@ void *capture_thread(void *arg) {
 			FD_ZERO(&fds);
 
 			for (dev = start_dev; dev < start_dev+n_devs; dev++)
-				FD_SET(fd[dev], &fds);
+				if (fd[dev] >= 0)
+					FD_SET(fd[dev], &fds);
 			/* Timeout. */
 			tv.tv_sec = timeout;
 			tv.tv_usec = 0;
@@ -701,7 +706,7 @@ void *capture_thread(void *arg) {
 
 			r = 0;
 			for (dev = start_dev; dev < start_dev+n_devs; dev++) {
-				if (FD_ISSET(fd[dev], &fds))
+				if (fd[dev] >= 0 && FD_ISSET(fd[dev], &fds))
 					r += read_frame(dev, frame_count - count);
 			}
 			if (r) {
@@ -801,7 +806,14 @@ static void stop_capturing(int dev)
 	}
 }
 
-static void start_capturing(int dev)
+static int streamon_failed(int dev)
+{
+	fprintf(stderr, "%s: VIDIOC_STREAMON error %d, %s: skip this camera\n",
+		dev_name[dev], errno, strerror(errno));
+	return -1;
+}
+
+static int start_capturing(int dev)
 {
 	unsigned int i;
 	enum v4l2_buf_type type;
@@ -826,7 +838,7 @@ static void start_capturing(int dev)
 			}
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 			break;
 
 		case IO_METHOD_USERPTR:
@@ -845,7 +857,7 @@ static void start_capturing(int dev)
 			}
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 			break;
 		case IO_METHOD_DMABUF:
 			/* enque dmabufs into v4l2 device */
@@ -866,10 +878,12 @@ static void start_capturing(int dev)
 			/* start v4l2 device */
 			type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 			if (-1 == xioctl(fd[dev], VIDIOC_STREAMON, &type))
-				errno_exit("VIDIOC_STREAMON");
+				return streamon_failed(dev);
 
 			break;
 	}
+
+	return 0;
 }
 
 static void uninit_device(int dev)
@@ -1230,6 +1244,343 @@ static void init_device(int dev)
 			init_dmabuf(dev);
 			break;
 	}
+}
+
+/*
+ * Set the sensor to the capture size and propagate it to the deserializer,
+ * CSI-2 and ISP pads, so -W/-H crops at the sensor (when it supports that
+ * size) instead of only scaling in VIN. The sensor picks the closest size it
+ * supports. A pad shared by several cameras gets the largest size.
+ */
+#define MC_MAX_HOPS	8
+
+struct mc_ent {
+	struct media_entity_desc desc;
+	struct media_pad_desc *pads;
+	struct media_link_desc *links;
+};
+
+struct mc_hop {
+	__u32 ent;
+	int sink;	/* -1 for the sensor */
+	int src;
+};
+
+struct mc_pad_size {
+	__u32 ent, pad;
+	unsigned int w, h;
+};
+
+static struct mc_ent *mc_ents;
+static int mc_n_ents;
+
+static void mc_free(void)
+{
+	for (int i = 0; i < mc_n_ents; i++) {
+		free(mc_ents[i].pads);
+		free(mc_ents[i].links);
+	}
+	free(mc_ents);
+	mc_ents = NULL;
+	mc_n_ents = 0;
+}
+
+static int mc_load(int mfd)
+{
+	struct media_entity_desc desc;
+
+	CLEAR(desc);
+	desc.id = MEDIA_ENT_ID_FLAG_NEXT;
+	while (!xioctl(mfd, MEDIA_IOC_ENUM_ENTITIES, &desc)) {
+		struct media_links_enum le;
+		struct mc_ent *e;
+
+		e = realloc(mc_ents, (mc_n_ents + 1) * sizeof(*e));
+		if (!e)
+			return -1;
+		mc_ents = e;
+		e = &mc_ents[mc_n_ents++];
+		e->desc = desc;
+		e->pads = calloc(desc.pads + 1, sizeof(*e->pads));
+		e->links = calloc(desc.links + 1, sizeof(*e->links));
+		if (!e->pads || !e->links)
+			return -1;
+
+		CLEAR(le);
+		le.entity = desc.id;
+		le.pads = e->pads;
+		le.links = e->links;
+		if (xioctl(mfd, MEDIA_IOC_ENUM_LINKS, &le))
+			return -1;
+
+		desc.id |= MEDIA_ENT_ID_FLAG_NEXT;
+	}
+	return 0;
+}
+
+static struct mc_ent *mc_find(__u32 id)
+{
+	for (int i = 0; i < mc_n_ents; i++)
+		if (mc_ents[i].desc.id == id)
+			return &mc_ents[i];
+	return NULL;
+}
+
+/* The pad feeding the sink pad (ent, pad) through an enabled link */
+static struct media_pad_desc *mc_upstream(__u32 ent, int pad)
+{
+	for (int i = 0; i < mc_n_ents; i++)
+		for (int j = 0; j < mc_ents[i].desc.links; j++) {
+			struct media_link_desc *l = &mc_ents[i].links[j];
+
+			if ((l->flags & MEDIA_LNK_FL_ENABLED) &&
+			    l->sink.entity == ent && l->sink.index == pad)
+				return &l->source;
+		}
+	return NULL;
+}
+
+static int mc_open_subdev(struct mc_ent *e)
+{
+	char path[64], target[256], node[300];
+	ssize_t n;
+	char *name;
+
+	snprintf(path, sizeof(path), "/sys/dev/char/%u:%u",
+		 e->desc.dev.major, e->desc.dev.minor);
+	n = readlink(path, target, sizeof(target) - 1);
+	if (n < 0)
+		return -1;
+	target[n] = '\0';
+	name = strrchr(target, '/');
+	snprintf(node, sizeof(node), "/dev/%s", name ? name + 1 : target);
+	return open(node, O_RDWR);
+}
+
+static int mc_count_pads(struct mc_ent *e, __u32 flag)
+{
+	int n = 0;
+
+	for (int i = 0; i < e->desc.pads; i++)
+		if (e->pads[i].flags & flag)
+			n++;
+	return n;
+}
+
+/* Sink pad of e that is routed to stream vc of its source pad src */
+static int mc_routed_sink(struct mc_ent *e, int src, int vc)
+{
+	struct v4l2_subdev_client_capability cap = {
+		.capabilities = V4L2_SUBDEV_CLIENT_CAP_STREAMS,
+	};
+	struct v4l2_subdev_route *routes = NULL;
+	struct v4l2_subdev_routing routing;
+	unsigned int len = 16;
+	int sink = -1, n = 0;
+	int sfd = mc_open_subdev(e);
+
+	if (sfd >= 0 && !xioctl(sfd, VIDIOC_SUBDEV_S_CLIENT_CAP, &cap)) {
+		for (;;) {
+			free(routes);
+			routes = calloc(len, sizeof(*routes));
+			if (!routes)
+				break;
+			CLEAR(routing);
+			routing.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+			routing.len_routes = len;
+			routing.routes = (__u64)(uintptr_t)routes;
+			if (xioctl(sfd, VIDIOC_SUBDEV_G_ROUTING, &routing))
+				break;
+			if (routing.num_routes <= len) {
+				for (unsigned int i = 0; i < routing.num_routes; i++)
+					if (routes[i].source_pad == src &&
+					    routes[i].source_stream == vc &&
+					    (routes[i].flags & V4L2_SUBDEV_ROUTE_FL_ACTIVE))
+						sink = routes[i].sink_pad;
+				break;
+			}
+			len = routing.num_routes;
+		}
+		free(routes);
+	}
+	if (sfd >= 0)
+		close(sfd);
+	if (sink >= 0)
+		return sink;
+
+	/* No routing: sink pad n carries stream n */
+	for (int i = 0; i < e->desc.pads; i++)
+		if ((e->pads[i].flags & MEDIA_PAD_FL_SINK) && n++ == vc)
+			return i;
+	return -1;
+}
+
+/* Walk from the video node up to the sensor, hops[n - 1] is the sensor */
+static int mc_chain(dev_t rdev, struct mc_hop *hops)
+{
+	struct mc_ent *e = NULL;
+	int pad = -1, vc = -1, n = 0;
+
+	for (int i = 0; i < mc_n_ents; i++)
+		if (mc_ents[i].desc.dev.major == major(rdev) &&
+		    mc_ents[i].desc.dev.minor == minor(rdev))
+			e = &mc_ents[i];
+	if (!e)
+		return -1;
+	for (int i = 0; i < e->desc.pads; i++)
+		if (e->pads[i].flags & MEDIA_PAD_FL_SINK)
+			pad = i;
+
+	while (pad >= 0 && n < MC_MAX_HOPS) {
+		struct media_pad_desc *src = mc_upstream(e->desc.id, pad);
+		int sinks;
+
+		if (!src || !(e = mc_find(src->entity)))
+			return -1;
+
+		/* The first multi-output entity (the ISP) selects the VC */
+		if (vc < 0 && mc_count_pads(e, MEDIA_PAD_FL_SOURCE) > 1) {
+			vc = 0;
+			for (int i = 0; i < src->index; i++)
+				if (e->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+					vc++;
+		}
+
+		sinks = mc_count_pads(e, MEDIA_PAD_FL_SINK);
+		if (!sinks) {
+			pad = -1;
+		} else if (sinks == 1) {
+			for (int i = 0; i < e->desc.pads; i++)
+				if (e->pads[i].flags & MEDIA_PAD_FL_SINK)
+					pad = i;
+		} else {
+			pad = mc_routed_sink(e, src->index, vc < 0 ? 0 : vc);
+			if (pad < 0)
+				return -1;
+		}
+
+		hops[n].ent = e->desc.id;
+		hops[n].sink = pad;
+		hops[n].src = src->index;
+		n++;
+		if (pad < 0)
+			return n;
+	}
+	return -1;
+}
+
+static int mc_set_size(__u32 ent, int pad, unsigned int *w, unsigned int *h)
+{
+	struct v4l2_subdev_format f;
+	int ret = -1;
+	int sfd = mc_open_subdev(mc_find(ent));
+
+	if (sfd < 0)
+		return -1;
+	CLEAR(f);
+	f.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+	f.pad = pad;
+	if (!xioctl(sfd, VIDIOC_SUBDEV_G_FMT, &f)) {
+		f.format.width = *w;
+		f.format.height = *h;
+		if (!xioctl(sfd, VIDIOC_SUBDEV_S_FMT, &f)) {
+			*w = f.format.width;
+			*h = f.format.height;
+			ret = 0;
+		}
+	}
+	close(sfd);
+	return ret;
+}
+
+static void mc_add_size(struct mc_pad_size *t, int *n, __u32 ent, __u32 pad,
+			unsigned int w, unsigned int h)
+{
+	int i;
+
+	for (i = 0; i < *n; i++)
+		if (t[i].ent == ent && t[i].pad == pad)
+			break;
+	if (i == *n) {
+		t[i] = (struct mc_pad_size){ ent, pad, w, h };
+		(*n)++;
+	}
+	if (w > t[i].w)
+		t[i].w = w;
+	if (h > t[i].h)
+		t[i].h = h;
+}
+
+static void setup_source_size(int first, int count)
+{
+	struct mc_hop hops[N_DEVS_MAX][MC_MAX_HOPS];
+	struct mc_pad_size sizes[N_DEVS_MAX * MC_MAX_HOPS * 2];
+	int n_hops[N_DEVS_MAX] = {0};
+	int n_sizes = 0, mfd = -1;
+	char name[32];
+	struct stat st;
+
+	if (stat(dev_name[first], &st))
+		return;
+
+	for (int m = 0; m < 16 && mfd < 0; m++) {
+		snprintf(name, sizeof(name), "/dev/media%d", m);
+		mfd = open(name, O_RDWR);
+		if (mfd < 0)
+			continue;
+		if (mc_load(mfd) || mc_chain(st.st_rdev, hops[first]) < 0) {
+			mc_free();
+			close(mfd);
+			mfd = -1;
+		}
+	}
+	if (mfd < 0) {
+		fprintf(stderr, "%s: no media graph, keep the media-ctl format\n",
+			dev_name[first]);
+		return;
+	}
+
+	for (int dev = first; dev < first + count; dev++) {
+		struct mc_hop *sensor;
+		unsigned int w = WIDTH, h = HEIGHT;
+
+		if (stat(dev_name[dev], &st))
+			continue;
+		n_hops[dev] = mc_chain(st.st_rdev, hops[dev]);
+		if (n_hops[dev] <= 0) {
+			n_hops[dev] = 0;
+			continue;
+		}
+
+		sensor = &hops[dev][n_hops[dev] - 1];
+		if (mc_set_size(sensor->ent, sensor->src, &w, &h)) {
+			fprintf(stderr, "%s: cannot set %s to %ux%u\n", dev_name[dev],
+				mc_find(sensor->ent)->desc.name, w, h);
+			n_hops[dev] = 0;
+			continue;
+		}
+
+		for (int i = n_hops[dev] - 2; i >= 0; i--) {
+			struct mc_hop *hop = &hops[dev][i];
+
+			mc_add_size(sizes, &n_sizes, hop->ent, hop->sink, w, h);
+			/* Per-camera sink pads, the source pad is shared */
+			if (mc_count_pads(mc_find(hop->ent), MEDIA_PAD_FL_SINK) > 1)
+				mc_add_size(sizes, &n_sizes, hop->ent, hop->src, w, h);
+		}
+	}
+
+	for (int i = 0; i < n_sizes; i++) {
+		unsigned int w = sizes[i].w, h = sizes[i].h;
+
+		if (mc_set_size(sizes[i].ent, sizes[i].pad, &w, &h))
+			fprintf(stderr, "cannot set %s:%u to %ux%u\n",
+				mc_find(sizes[i].ent)->desc.name, sizes[i].pad,
+				sizes[i].w, sizes[i].h);
+	}
+
+	mc_free();
+	close(mfd);
 }
 
 static void close_device(int dev)
@@ -1672,8 +2023,8 @@ static void usage(FILE *fp, char **argv)
 		 "-s | --framerate	   Set framerate\n"
 		 "-L | --left	   Video left crop [%i]\n"
 		 "-T | --top	   Video top crop [%i]\n"
-		 "-W | --width	   Video width [%i]\n"
-		 "-H | --height	   Video height [%i]\n"
+		 "-W | --width	   Video width, also sets the sensor size [%i]\n"
+		 "-H | --height	   Video height, also sets the sensor size [%i]\n"
 		 "-t | --timeout	   Select timeout [%i]sec\n"
 		 "",
 		 argv[0], dev_name[0], n_devs, drmdev_name, format_name, frame_count, LEFT, TOP, WIDTH, HEIGHT, timeout);
@@ -1717,7 +2068,7 @@ int extractNumber(const char* str) {
 
 int main(int argc, char **argv)
 {
-	int dev;
+	int dev, n_active = 0;
 	dev_name[0] = "/dev/video0";
 	fbdev_name = "/dev/fb0";
 	format_name = "uyvy";
@@ -1860,11 +2211,32 @@ int main(int argc, char **argv)
 		cmem = 0;
 	}
 
-	/* Init Video Capture */
+	setup_source_size(start_dev, n_devs);
+
+	/*
+	 * Init Video Capture, a camera that fails to start is skipped. Close it
+	 * only after the others started: the deserializer keeps its links up
+	 * while a video node is open.
+	 */
+	int skipped[N_DEVS_MAX] = {0};
+
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
 		open_device(dev);
 		init_device(dev);
-		start_capturing(dev);
+		if (start_capturing(dev)) {
+			uninit_device(dev);
+			skipped[dev] = 1;
+			continue;
+		}
+		n_active++;
+	}
+	for (dev = start_dev; dev < start_dev+n_devs; dev++)
+		if (skipped[dev])
+			close_device(dev);
+
+	if (!n_active) {
+		fprintf(stderr, "No camera started\n");
+		exit(EXIT_FAILURE);
 	}
 
 	if (out_fb) {
@@ -1903,6 +2275,8 @@ int main(int argc, char **argv)
 	close_fb();
 
 	for (dev = start_dev; dev < start_dev+n_devs; dev++) {
+		if (skipped[dev])
+			continue;
 		stop_capturing(dev);
 		uninit_device(dev);
 		close_device(dev);
